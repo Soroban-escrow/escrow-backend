@@ -55,7 +55,7 @@ docker compose logs --tail=100 app | grep -i -E "indexer|rpc"
 escrowd doctor
 ```
 - RPC errors or timeouts: the provider is down or rate limiting you. The indexer retries on its own; consider a second provider via `STELLAR_RPC_URL`.
-- `cursor outside the retained range`: the worker was down longer than the RPC keeps events. It drops the cursor and restarts from the fallback. Run `escrowd reindex --from-ledger N` with the oldest ledger you still need (events older than the RPC's retention cannot be read; the contract's state is still correct on chain, and `get_bounty` is what payouts use).
+- `cursor outside the retained range`: the worker was down longer than the RPC keeps events. It drops the cursor and restarts from the fallback. Run `escrowd reindex --from-ledger N` with the oldest ledger you still need (events older than the RPC's retention cannot be read; the contract's state is still correct on chain, and `get_bounty` is what payouts use). Use `--to-ledger M` to stop at an upper ledger bound, and `--dry-run` to decode and classify events (`applied`/`stale`/`untracked`/`anomaly`) inside a rolled-back transaction without writing to the database.
 - A log line about a malformed event: a tracked event could not be decoded, so the indexer **stopped advancing on purpose** rather than index something wrong. Do not skip it: investigate (did the contract change?).
 
 ### Dead jobs
@@ -135,11 +135,17 @@ Back up the whole database daily; it is small.
 docker compose exec -T db pg_dump -U escrow -Fc escrow > /backups/escrow-$(date +%F).dump
 find /backups -name 'escrow-*.dump' -mtime +14 -delete
 ```
-Copy the dumps off the host (object storage or another machine). **A backup you have not restored is a hope, not a backup**: restore into a scratch database regularly:
+Copy the dumps off the host (object storage or another machine) with server-side or client-side encryption (e.g., KMS-managed S3/GCS bucket or `age`/`gpg` encryption at rest, separate credentials from the database host).
+
+**RPO / RTO targets:**
+- **RPO (Recovery Point Objective):** 24 hours for off-chain tables (`users`, `intents`, `audit_log`); **0** for on-chain bounty state (rebuilt via `escrowd reindex --from-ledger N --to-ledger M` and `escrowd reconcile`).
+- **RTO (Recovery Time Objective):** < 15 minutes for database restore + forward migrations (`escrowd migrate`) + verification (`escrowd doctor`).
+
+**A backup you have not restored is a hope, not a backup**: run the automated restore drill regularly against a scratch database:
 ```bash
-createdb escrow_restore && pg_restore -d escrow_restore --no-owner /backups/escrow-YYYY-MM-DD.dump
-DATABASE_URL=postgres://…/escrow_restore escrowd doctor
+./scripts/restore-drill.sh --dump /backups/escrow-YYYY-MM-DD.dump
 ```
+This restores into a fresh scratch database, runs `escrowd migrate`, `escrowd doctor`, validates constraints/row counts and read-only reconciliation (`escrowd reconcile --dry-run`), and prints a timed one-page report (exiting non-zero on any failure).
 
 **Total loss of the database:** create a fresh one, `escrowd migrate`, restore the latest dump if you have one, then `escrowd sync-installations` and `escrowd reindex --from-ledger <contract deploy ledger or the oldest the RPC still holds>`. Without a dump, bounty state returns but wallet links must be redone by contributors and the bot will post new cards (the old ones remain on the issues).
 
