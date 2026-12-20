@@ -69,14 +69,20 @@ pub async fn worker(rt: &Runtime, stop: CancellationToken) -> Result<()> {
     Ok(())
 }
 
-pub async fn reindex(rt: Runtime, from_ledger: u32) -> Result<()> {
-    escrow_db::webhooks::delete_cursor(&rt.db.pool, indexer::CURSOR_ID).await?;
+pub async fn reindex(rt: Runtime, from_ledger: u32, to_ledger: Option<u32>, dry_run: bool) -> Result<()> {
     let deps = rt.indexer_deps(Some(from_ledger));
-    let r = indexer::poll_once(&deps).await.context("reindex failed")?;
+    let r = indexer::reindex_with(&deps, indexer::ReindexOptions { from_ledger, to_ledger, dry_run }).await.context("reindex failed")?;
+    let range = match to_ledger {
+        Some(to) => format!("ledgers {from_ledger}..={to}"),
+        None => format!("ledger {from_ledger} to tip"),
+    };
     println!(
-        "read {} event(s) from ledger {from_ledger}: {} applied, {} anomalies{}",
+        "{}read {} event(s) from {range}: {} applied, {} stale, {} untracked, {} anomalies{}",
+        if dry_run { "[dry-run, rolled back] " } else { "" },
         r.events_seen,
         r.applied,
+        r.stale,
+        r.untracked,
         r.anomalies,
         if r.cursor_reset { " (cursor was outside the RPC's retention window)" } else { "" }
     );
