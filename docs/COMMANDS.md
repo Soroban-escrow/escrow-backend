@@ -10,9 +10,9 @@ Places a funding request on an open issue. Creates a signed funding link valid f
 /bounty 50 USDC 14d
 ```
 
-- Amount is required (for example `50` or `5.5`).
-- Token defaults to USDC; pass `XLM` to request XLM.
-- Duration defaults to 14 days.
+- Amount is required (for example `50`, `5.5`, or `1,000`).
+- Token defaults to USDC; pass `XLM` to request XLM (case-insensitive; space between amount and token is optional, e.g. `50usdc`).
+- Duration defaults to 14 days; accepts `d`/`day`/`days` or `w`/`week`/`weeks` (for example `7d`, `2weeks`).
 - Needs write access on the repository.
 
 ## `/bounty topup <amount>`

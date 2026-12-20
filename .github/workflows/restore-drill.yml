@@ -1,0 +1,41 @@
+name: Backup Restore Drill
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  restore-drill:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: escrow
+          POSTGRES_PASSWORD: escrow_drill_password
+          POSTGRES_DB: escrow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - run: cargo build --bin escrowd
+      - name: Seed database and run restore drill
+        env:
+          DATABASE_URL: postgres://escrow:escrow_drill_password@127.0.0.1:5432/escrow
+          RESTORE_ADMIN_URL: postgres://escrow:escrow_drill_password@127.0.0.1:5432/postgres
+          ESCROWD_BIN: target/debug/escrowd
+        run: |
+          target/debug/escrowd migrate
+          chmod +x scripts/restore-drill.sh
+          ./scripts/restore-drill.sh

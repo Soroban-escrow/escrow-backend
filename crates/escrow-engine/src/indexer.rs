@@ -189,11 +189,20 @@ pub async fn apply_event(conn: &mut PgConnection, ev: &ChainEvent, meta: &EventM
 pub struct PollReport {
     pub events_seen: usize,
     pub applied: usize,
+    pub stale: usize,
+    pub untracked: usize,
     pub anomalies: usize,
     /// the saved cursor was outside the RPC's retention; it was dropped and the next poll restarts from the fallback
     pub cursor_reset: bool,
     /// true when the poll caught up to the chain tip; false when it stopped because MAX_PAGES was reached
     pub caught_up: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReindexOptions {
+    pub from_ledger: u32,
+    pub to_ledger: Option<u32>,
+    pub dry_run: bool,
 }
 
 async fn fetch(d: &IndexerDeps, saved: Option<&escrow_db::IndexerCursor>) -> Result<EventsPage, ChainError> {
@@ -277,7 +286,12 @@ pub async fn poll_once(d: &IndexerDeps) -> Result<PollReport, EngineError> {
                     .await?;
                     tracing::warn!(event = %raw.id, kind = ev.kind(), "anomalous event ignored");
                 }
-                Outcome::Stale | Outcome::Untracked => {}
+                Outcome::Stale => {
+                    report.stale += 1;
+                }
+                Outcome::Untracked => {
+                    report.untracked += 1;
+                }
             }
         }
         webhooks::save_cursor(&mut *tx, CURSOR_ID, &page.cursor, i32::try_from(ledger).unwrap_or(i32::MAX)).await?;
@@ -291,6 +305,97 @@ pub async fn poll_once(d: &IndexerDeps) -> Result<PollReport, EngineError> {
             break;
         }
     }
+    Ok(report)
+}
+
+/// Replays events from `opts.from_ledger`, optionally stopping at `opts.to_ledger`.
+/// When `opts.dry_run` is true, all decoded events are classified inside a single
+/// rolled-back transaction without mutating the database or cursor.
+pub async fn reindex_with(d: &IndexerDeps, opts: ReindexOptions) -> Result<PollReport, EngineError> {
+    if let Some(to) = opts.to_ledger {
+        if to < opts.from_ledger {
+            return Err(EngineError::Chain(ChainError::Decode(format!("to-ledger ({to}) must be >= from-ledger ({})", opts.from_ledger))));
+        }
+    }
+
+    if !opts.dry_run {
+        webhooks::delete_cursor(&d.db.pool, CURSOR_ID).await?;
+    }
+
+    let mut report = PollReport::default();
+    let mut next_cursor: Option<String> = None;
+    let mut dry_tx = if opts.dry_run { Some(d.db.pool.begin().await?) } else { None };
+
+    for _ in 0..MAX_PAGES {
+        let page = match &next_cursor {
+            Some(c) => d.source.events_from_cursor(c, PAGE_LIMIT).await?,
+            None => d.source.events_from_ledger(opts.from_ledger, PAGE_LIMIT).await?,
+        };
+
+        let mut tx_owned = if opts.dry_run { None } else { Some(d.db.pool.begin().await?) };
+        let conn: &mut PgConnection = match (&mut dry_tx, &mut tx_owned) {
+            (Some(t), _) => &mut *t,
+            (_, Some(t)) => &mut *t,
+            _ => unreachable!(),
+        };
+
+        let mut ledger = opts.from_ledger.max(cursor_ledger(&page.cursor));
+        let mut hit_to_ledger = false;
+        for raw in &page.events {
+            if let Some(to) = opts.to_ledger {
+                if raw.ledger > to {
+                    hit_to_ledger = true;
+                    continue;
+                }
+            }
+            report.events_seen += 1;
+            if !raw.in_successful_contract_call {
+                continue;
+            }
+            let decoded = raw.decode()?;
+            ledger = ledger.max(raw.ledger);
+            let Some(ev) = decoded else { continue };
+            let closed_at = match DateTime::parse_from_rfc3339(&raw.ledger_closed_at) {
+                Ok(t) => t.with_timezone(&Utc),
+                Err(_) => Utc::now(),
+            };
+            let meta = EventMeta { event_id: &raw.id, tx_hash: &raw.tx_hash, closed_at, ledger: raw.ledger };
+            match apply_event(conn, &ev, &meta).await? {
+                Outcome::Applied => {
+                    report.applied += 1;
+                    if !opts.dry_run {
+                        let bid = i64::try_from(ev.bounty_id()).unwrap_or(0);
+                        jobs::enqueue_card_refresh(&mut *conn, bid).await?;
+                        if matches!(ev, ChainEvent::Released { .. }) {
+                            jobs::enqueue_payout_announcement(&mut *conn, bid).await?;
+                        }
+                    }
+                }
+                Outcome::Stale => report.stale += 1,
+                Outcome::Untracked => report.untracked += 1,
+                Outcome::Anomaly => report.anomalies += 1,
+            }
+        }
+
+        if let Some(mut tx) = tx_owned {
+            let capped_ledger = opts.to_ledger.map_or(ledger, |to| ledger.min(to));
+            webhooks::save_cursor(&mut *tx, CURSOR_ID, &page.cursor, i32::try_from(capped_ledger).unwrap_or(i32::MAX)).await?;
+            tx.commit().await?;
+        }
+
+        let reached_bound = opts.to_ledger.is_some_and(|to| cursor_ledger(&page.cursor) >= to) || hit_to_ledger;
+        let caught_up = cursor_ledger(&page.cursor) + 1 >= page.latest_ledger || next_cursor.as_deref() == Some(page.cursor.as_str());
+        if reached_bound || (page.events.len() < PAGE_LIMIT as usize && caught_up) {
+            report.caught_up = true;
+            break;
+        }
+        next_cursor = Some(page.cursor);
+    }
+
+    if let Some(tx) = dry_tx {
+        tx.rollback().await?;
+    }
+
     Ok(report)
 }
 
@@ -382,5 +487,27 @@ pub async fn run(d: IndexerDeps, stop: CancellationToken, interval: StdDuration)
             }
         }
         tokio::select! { _ = stop.cancelled() => break, _ = tokio::time::sleep(interval) => {} }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reindex_options_default_has_no_bounds_or_dry_run() {
+        let opts = ReindexOptions::default();
+        assert_eq!(opts.to_ledger, None);
+        assert!(!opts.dry_run);
+    }
+
+    #[test]
+    fn poll_report_default_starts_zeroed() {
+        let r = PollReport::default();
+        assert_eq!(r.applied, 0);
+        assert_eq!(r.stale, 0);
+        assert_eq!(r.untracked, 0);
+        assert_eq!(r.anomalies, 0);
+        assert!(!r.caught_up);
     }
 }

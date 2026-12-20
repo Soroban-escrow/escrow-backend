@@ -13,7 +13,7 @@ use axum::{
 use escrow_core::security::ct_eq;
 use escrow_db::{
     AiReview, Bounty, Payout, PullRequest,
-    bounties::{self, ListFilter, Listed, RepoName, Sort},
+    bounties::{self, ListCursor, ListFilter, Listed, RepoName, Sort},
     payouts, prs, reviews, users,
 };
 use escrow_engine::ops::health_report;
@@ -85,6 +85,9 @@ pub struct ListQuery {
     status: Option<String>,
     token: Option<String>,
     min_amount: Option<String>,
+    max_amount: Option<String>,
+    repo: Option<String>,
+    language: Option<String>,
     q: Option<String>,
     sort: Option<String>,
     cursor: Option<String>,
@@ -102,46 +105,105 @@ pub struct Page {
     next_cursor: Option<String>,
 }
 
+fn valid_repo_name(s: &str) -> bool {
+    let Some((owner, name)) = s.split_once('/') else {
+        return false;
+    };
+    !owner.is_empty()
+        && !name.is_empty()
+        && !name.contains('/')
+        && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+fn valid_language(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'#'))
+}
+
 pub async fn list_bounties(
     State(s): State<AppState>,
     q: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult<Json<Page>> {
     let Query(q) = q.map_err(|_| ApiError::bad_request("invalid query"))?;
-    let bad = || ApiError::bad_request("invalid query");
-    let status = match q.status.as_deref() {
-        None => "OPEN".to_string(),
-        Some(v) if v.parse::<escrow_core::BountyStatus>().is_ok() => v.to_string(),
-        Some(_) => return Err(bad()),
+    let statuses = match q.status.as_deref() {
+        None => vec!["OPEN".to_string()],
+        Some(raw) => {
+            let mut parsed = Vec::new();
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if trimmed.parse::<escrow_core::BountyStatus>().is_err() {
+                    return Err(ApiError::bad_request("invalid status"));
+                }
+                parsed.push(trimmed.to_string());
+            }
+            parsed
+        }
     };
     let sort = match q.sort.as_deref() {
         None | Some("newest") => Sort::Newest,
         Some("highest") => Sort::Highest,
         Some("ending") => Sort::Ending,
-        Some(_) => return Err(bad()),
+        Some(_) => return Err(ApiError::bad_request("invalid sort")),
     };
-    if q.min_amount.as_deref().is_some_and(|m| !digits(m, 39))
-        || q.cursor.as_deref().is_some_and(|c| !digits(c, 18))
-        || q.q.as_deref().is_some_and(|t| t.chars().count() > 100)
-    {
-        return Err(bad());
+    if q.min_amount.as_deref().is_some_and(|m| !digits(m, 39)) {
+        return Err(ApiError::bad_request("invalid minAmount"));
     }
+    if q.max_amount.as_deref().is_some_and(|m| !digits(m, 39)) {
+        return Err(ApiError::bad_request("invalid maxAmount"));
+    }
+    if q.repo.as_deref().is_some_and(|r| !valid_repo_name(r)) {
+        return Err(ApiError::bad_request("invalid repo"));
+    }
+    if q.language.as_deref().is_some_and(|l| !valid_language(l)) {
+        return Err(ApiError::bad_request("invalid language"));
+    }
+    if q.q.as_deref().is_some_and(|t| t.chars().count() > 100) {
+        return Err(ApiError::bad_request("invalid q"));
+    }
+    let token = match q.token.as_deref() {
+        None => None,
+        Some(t) if t.eq_ignore_ascii_case("USDC") => Some(s.cfg.tokens.usdc.clone()),
+        Some(t) if t.eq_ignore_ascii_case("XLM") => Some(s.cfg.tokens.xlm.clone()),
+        Some(t) if t.len() == 56 && t.starts_with('C') => Some(t.to_string()),
+        Some(_) => return Err(ApiError::bad_request("invalid token")),
+    };
+    let cursor = match q.cursor.as_deref() {
+        None => None,
+        Some(raw) => Some(ListCursor::decode(raw, sort).ok_or_else(|| ApiError::bad_request("invalid cursor"))?),
+    };
     let limit = match q.limit.as_deref() {
         None => 20,
-        Some(l) => l.parse::<i64>().ok().filter(|n| (1..=50).contains(n)).ok_or_else(bad)?,
+        Some(l) => l.parse::<i64>().ok().filter(|n| (1..=50).contains(n)).ok_or_else(|| ApiError::bad_request("invalid limit"))?,
     };
     let filter = ListFilter {
-        status,
-        token: q.token,
+        statuses,
+        token,
         min_amount: q.min_amount,
+        max_amount: q.max_amount,
+        repo: q.repo,
+        language: q.language,
         q: q.q.filter(|t| !t.is_empty()),
         sort,
-        cursor: q.cursor.and_then(|c| c.parse().ok()),
+        cursor,
         limit,
     };
     let mut rows = bounties::list(&s.db.pool, &filter).await?;
     let more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
-    let next_cursor = if more { rows.last().map(|r| r.bounty.id.to_string()) } else { None };
+    let next_cursor = if more {
+        rows.last().map(|r| match sort {
+            Sort::Newest => ListCursor::Id(r.bounty.id).encode(),
+            Sort::Highest => ListCursor::Highest { amount: r.bounty.amount.clone(), id: r.bounty.id }.encode(),
+            Sort::Ending => ListCursor::Ending {
+                deadline_secs: r.bounty.deadline.timestamp(),
+                deadline_nanos: r.bounty.deadline.timestamp_subsec_nanos(),
+                id: r.bounty.id,
+            }
+            .encode(),
+        })
+    } else {
+        None
+    };
     Ok(Json(Page { items: rows, next_cursor }))
 }
 
@@ -192,4 +254,26 @@ pub async fn get_user(State(s): State<AppState>, Path(login): Path<String>) -> A
         .map(|e| json!({ "bounty": e.bounty, "txHash": e.payout.tx_hash }))
         .collect();
     Ok(Json(json!({ "login": u.github_login, "avatarUrl": u.avatar_url, "paid": paid })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_and_language_validators_accept_valid_and_reject_invalid() {
+        assert!(valid_repo_name("Soroban-escrow/escrow-backend"));
+        assert!(valid_repo_name("org_1/repo.rs"));
+        assert!(!valid_repo_name("noslash"));
+        assert!(!valid_repo_name("/repo"));
+        assert!(!valid_repo_name("org/"));
+        assert!(!valid_repo_name("org/a/b"));
+        assert!(!valid_repo_name("org/bad repo"));
+
+        assert!(valid_language("Rust"));
+        assert!(valid_language("C++"));
+        assert!(valid_language("C#"));
+        assert!(!valid_language(""));
+        assert!(!valid_language("Rust;DROP"));
+    }
 }

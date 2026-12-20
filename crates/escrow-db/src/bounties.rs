@@ -227,20 +227,83 @@ pub enum Sort {
     Ending,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListCursor {
+    /// Legacy or `Newest` cursor: `(id)`.
+    Id(i64),
+    /// Keyset cursor for `Highest`: `(amount, id)`.
+    Highest { amount: String, id: i64 },
+    /// Keyset cursor for `Ending`: `(deadline_unix_nanos, id)`.
+    Ending { deadline_secs: i64, deadline_nanos: u32, id: i64 },
+}
+
+impl ListCursor {
+    pub fn encode(&self) -> String {
+        match self {
+            Self::Id(id) => id.to_string(),
+            Self::Highest { amount, id } => format!("h:{amount}:{id}"),
+            Self::Ending { deadline_secs, deadline_nanos, id } => {
+                format!("e:{deadline_secs}.{deadline_nanos}:{id}")
+            }
+        }
+    }
+
+    pub fn decode(raw: &str, sort: Sort) -> Option<Self> {
+        if let Ok(id) = raw.parse::<i64>() {
+            return (id >= 0).then_some(Self::Id(id));
+        }
+        match sort {
+            Sort::Newest => None,
+            Sort::Highest => {
+                let rest = raw.strip_prefix("h:")?;
+                let (amount, id_str) = rest.split_once(':')?;
+                if amount.is_empty() || !amount.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let id = id_str.parse::<i64>().ok().filter(|v| *v >= 0)?;
+                Some(Self::Highest { amount: amount.to_string(), id })
+            }
+            Sort::Ending => {
+                let rest = raw.strip_prefix("e:")?;
+                let (ts, id_str) = rest.split_once(':')?;
+                let (secs_s, nanos_s) = ts.split_once('.')?;
+                let deadline_secs = secs_s.parse::<i64>().ok()?;
+                let deadline_nanos = nanos_s.parse::<u32>().ok().filter(|n| *n < 1_000_000_000)?;
+                let id = id_str.parse::<i64>().ok().filter(|v| *v >= 0)?;
+                Some(Self::Ending { deadline_secs, deadline_nanos, id })
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ListFilter {
-    pub status: String,
+    pub statuses: Vec<String>,
     pub token: Option<String>,
     pub min_amount: Option<String>,
+    pub max_amount: Option<String>,
+    pub repo: Option<String>,
+    pub language: Option<String>,
     pub q: Option<String>,
     pub sort: Sort,
-    pub cursor: Option<i64>,
+    pub cursor: Option<ListCursor>,
     pub limit: i64,
 }
 
 impl Default for ListFilter {
     fn default() -> Self {
-        Self { status: "OPEN".into(), token: None, min_amount: None, q: None, sort: Sort::Newest, cursor: None, limit: 20 }
+        Self {
+            statuses: vec!["OPEN".into()],
+            token: None,
+            min_amount: None,
+            max_amount: None,
+            repo: None,
+            language: None,
+            q: None,
+            sort: Sort::Newest,
+            cursor: None,
+            limit: 20,
+        }
     }
 }
 
@@ -289,36 +352,60 @@ pub fn like_escape(s: &str) -> String {
 
 /// Returns up to `limit + 1` rows so the caller can tell whether another page exists.
 pub async fn list<'e>(ex: impl PgExecutor<'e>, f: &ListFilter) -> Result<Vec<Listed>, sqlx::Error> {
+    let statuses = if f.statuses.is_empty() { vec!["OPEN".to_string()] } else { f.statuses.clone() };
     let mut q: QueryBuilder<Postgres> = QueryBuilder::new(format!(
         "SELECT {}, r.full_name AS repo_full_name, (SELECT count(*) FROM pull_request_bounties l WHERE l.bounty_id = b.id) AS pr_count
-         FROM bounties b JOIN repos r ON r.id = b.repo_id WHERE b.status = ",
+         FROM bounties b JOIN repos r ON r.id = b.repo_id WHERE b.status = ANY(",
         qualified_cols()
     ));
-    q.push_bind(f.status.clone());
+    q.push_bind(statuses).push(")");
     if let Some(t) = &f.token {
         q.push(" AND b.token = ").push_bind(t.clone());
     }
     if let Some(m) = &f.min_amount {
         q.push(" AND b.amount >= ").push_bind(m.clone()).push("::numeric");
     }
+    if let Some(m) = &f.max_amount {
+        q.push(" AND b.amount <= ").push_bind(m.clone()).push("::numeric");
+    }
+    if let Some(repo) = &f.repo {
+        q.push(" AND r.full_name = ").push_bind(repo.clone());
+    }
+    if let Some(lang) = &f.language {
+        q.push(" AND lower(r.language) = lower(").push_bind(lang.clone()).push(")");
+    }
     if let Some(text) = &f.q {
         let pat = format!("%{}%", like_escape(text));
         q.push(" AND (b.issue_title ILIKE ").push_bind(pat.clone()).push(" OR r.full_name ILIKE ").push_bind(pat).push(")");
     }
-    if let Some(c) = f.cursor {
-        // continue strictly after the cursor row in the chosen order
-        match f.sort {
-            Sort::Newest => {
-                q.push(" AND b.id < ").push_bind(c);
+    if let Some(cursor) = &f.cursor {
+        match (f.sort, cursor) {
+            (Sort::Newest, ListCursor::Id(c)) => {
+                q.push(" AND b.id < ").push_bind(*c);
             }
-            Sort::Highest => {
-                q.push(" AND (b.amount, b.id) < (SELECT amount, id FROM bounties WHERE id = ").push_bind(c).push(")");
+            (Sort::Highest, ListCursor::Highest { amount, id }) => {
+                q.push(" AND (b.amount, b.id) < (").push_bind(amount.clone()).push("::numeric, ").push_bind(*id).push(")");
             }
-            Sort::Ending => {
-                q.push(" AND (b.deadline > (SELECT deadline FROM bounties WHERE id = ").push_bind(c);
-                q.push(") OR (b.deadline = (SELECT deadline FROM bounties WHERE id = ").push_bind(c);
-                q.push(") AND b.id < ").push_bind(c).push("))");
+            (Sort::Highest, ListCursor::Id(c)) => {
+                q.push(" AND (b.amount, b.id) < (SELECT amount, id FROM bounties WHERE id = ").push_bind(*c).push(")");
             }
+            (Sort::Ending, ListCursor::Ending { deadline_secs, deadline_nanos, id }) => {
+                if let Some(dt) = chrono::DateTime::from_timestamp(*deadline_secs, *deadline_nanos) {
+                    q.push(" AND (b.deadline > ")
+                        .push_bind(dt)
+                        .push(" OR (b.deadline = ")
+                        .push_bind(dt)
+                        .push(" AND b.id < ")
+                        .push_bind(*id)
+                        .push("))");
+                }
+            }
+            (Sort::Ending, ListCursor::Id(c)) => {
+                q.push(" AND (b.deadline > (SELECT deadline FROM bounties WHERE id = ").push_bind(*c);
+                q.push(") OR (b.deadline = (SELECT deadline FROM bounties WHERE id = ").push_bind(*c);
+                q.push(") AND b.id < ").push_bind(*c).push("))");
+            }
+            _ => {}
         }
     }
     q.push(match f.sort {
@@ -350,5 +437,21 @@ mod tests {
         assert!(q.starts_with("b.id, b.repo_id"));
         assert!(q.contains("b.amount::text AS amount"));
         assert!(!q.contains(", id,"));
+    }
+
+    #[test]
+    fn list_cursor_roundtrips_all_variants() {
+        let c1 = ListCursor::Id(42);
+        assert_eq!(ListCursor::decode(&c1.encode(), Sort::Newest), Some(c1));
+
+        let c2 = ListCursor::Highest { amount: "123456789012345".into(), id: 99 };
+        assert_eq!(ListCursor::decode(&c2.encode(), Sort::Highest), Some(c2));
+
+        let c3 = ListCursor::Ending { deadline_secs: 1_700_000_000, deadline_nanos: 123_456_789, id: 7 };
+        assert_eq!(ListCursor::decode(&c3.encode(), Sort::Ending), Some(c3));
+
+        assert_eq!(ListCursor::decode("not-a-cursor", Sort::Newest), None);
+        assert_eq!(ListCursor::decode("h:abc:1", Sort::Highest), None);
+        assert_eq!(ListCursor::decode("e:1:2:3:4", Sort::Ending), None);
     }
 }

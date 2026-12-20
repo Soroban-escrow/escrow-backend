@@ -48,6 +48,12 @@ enum Cmd {
         /// first ledger to read (must still be within the RPC's retention window)
         #[arg(long)]
         from_ledger: u32,
+        /// optional upper-bound ledger (inclusive) to stop at
+        #[arg(long)]
+        to_ledger: Option<u32>,
+        /// decode and classify events inside a rolled-back transaction without writing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Score the AI reviewer against the built-in cases
     Eval,
@@ -112,7 +118,9 @@ async fn main() -> Result<()> {
             println!("synced {i} installation(s) and {r} repositor{}", if r == 1 { "y" } else { "ies" });
             Ok(())
         }
-        Cmd::Reindex { from_ledger } => run::reindex(runtime::connect(cfg, auto_migrate()).await?, from_ledger).await,
+        Cmd::Reindex { from_ledger, to_ledger, dry_run } => {
+            run::reindex(runtime::connect(cfg, auto_migrate()).await?, from_ledger, to_ledger, dry_run).await
+        }
         Cmd::Eval => run::eval(&cfg).await,
         Cmd::Serve | Cmd::Worker | Cmd::All => {
             let rt = runtime::connect(cfg, auto_migrate()).await?;
